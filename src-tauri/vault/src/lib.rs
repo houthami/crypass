@@ -31,6 +31,7 @@ const SALT_BYTES: usize = 16;
 const NONCE_BYTES: usize = 12;
 const BEFORE_RESTORE: &str = "before-restore";
 const QUICK_UNLOCK: &str = "hello";
+const SIGN_IN_UNLOCK: &str = "signin";
 
 // Upper limits stop a tampered file from forcing a huge memory allocation.
 const MAX_MEMORY_KIB: u32 = 2 * 1024 * 1024;
@@ -68,6 +69,7 @@ pub enum Error {
     BackupMismatch,
     SamePassword,
     QuickUnlockFailed,
+    SignInUnlockFailed,
     OldCopyRemains(PathBuf),
     Io(io::Error),
 }
@@ -96,6 +98,10 @@ impl fmt::Display for Error {
             Error::QuickUnlockFailed => {
                 write!(f, "Windows Hello couldn't open the vault. Use your master password.")
             }
+            Error::SignInUnlockFailed => write!(
+                f,
+                "Your Windows sign-in couldn't open the vault. Use your master password."
+            ),
             Error::OldCopyRemains(path) => write!(
                 f,
                 "The password was changed, but an old copy couldn't be deleted. Delete it yourself: {}",
@@ -159,6 +165,15 @@ struct VaultFile {
 struct QuickUnlockFile {
     nonce: String,
     ciphertext: String,
+}
+
+/// The vault key, protected by the operating system for the signed-in user.
+#[derive(Serialize, Deserialize)]
+struct SignInUnlockFile {
+    /// The salt of the vault it was made for. A different salt means the vault
+    /// was replaced or re-encrypted since, so this file is stale.
+    salt: String,
+    protected_key: String,
 }
 
 pub struct Vault {
@@ -276,7 +291,7 @@ impl Vault {
         next.write(&next.contents)?;
         *self = next;
 
-        for extension in ["bak", BEFORE_RESTORE, QUICK_UNLOCK] {
+        for extension in ["bak", BEFORE_RESTORE, QUICK_UNLOCK, SIGN_IN_UNLOCK] {
             let old_copy = append_extension(&self.path, extension);
             if old_copy.exists() {
                 fs::remove_file(&old_copy).map_err(|_| Error::OldCopyRemains(old_copy))?;
@@ -337,6 +352,51 @@ impl Vault {
         }
         key.copy_from_slice(&opened);
         Self::decrypt(path, file, key).map_err(|_| Error::QuickUnlockFailed)
+    }
+
+    /// Lets the vault open without the master password for as long as `protect`'s
+    /// guard allows, such as Windows' protection of a user's own data (DPAPI),
+    /// which only that user's sign-in can undo. `protect` receives the vault key.
+    pub fn enable_sign_in_unlock(
+        &self,
+        protect: impl FnOnce(&[u8]) -> Result<Vec<u8>, String>,
+    ) -> Result<(), Error> {
+        let protected_key =
+            protect(self.key.as_slice()).map_err(|_| Error::SignInUnlockFailed)?;
+        let file = SignInUnlockFile {
+            salt: self.header.kdf.salt.clone(),
+            protected_key: hex::encode(protected_key),
+        };
+        let bytes =
+            serde_json::to_vec(&file).map_err(|_| Error::Damaged("couldn't encode contents"))?;
+        replace_file(&append_extension(&self.path, SIGN_IN_UNLOCK), &bytes)?;
+        Ok(())
+    }
+
+    /// Opens the vault with the key saved by `enable_sign_in_unlock`.
+    /// `unprotect` reverses that function's `protect`.
+    pub fn open_with_sign_in(
+        path: &Path,
+        unprotect: impl FnOnce(&[u8]) -> Result<Vec<u8>, String>,
+    ) -> Result<Self, Error> {
+        let file = parse_file(&fs::read(path)?)?;
+        let saved: SignInUnlockFile =
+            serde_json::from_slice(&fs::read(append_extension(path, SIGN_IN_UNLOCK))?)
+                .map_err(|_| Error::SignInUnlockFailed)?;
+        if saved.salt != file.header.kdf.salt {
+            return Err(Error::SignInUnlockFailed);
+        }
+        let protected_key =
+            hex::decode(&saved.protected_key).map_err(|_| Error::SignInUnlockFailed)?;
+        let opened = Zeroizing::new(unprotect(&protected_key).map_err(|_| Error::SignInUnlockFailed)?);
+
+        let mut key = Zeroizing::new([0u8; 32]);
+        if opened.len() != key.len() {
+            return Err(Error::SignInUnlockFailed);
+        }
+        key.copy_from_slice(&opened);
+        // Decrypting checks the key: a wrong one fails authentication.
+        Self::decrypt(path, file, key).map_err(|_| Error::SignInUnlockFailed)
     }
     pub fn entries(&self) -> &[Entry] {
         &self.contents.entries
@@ -567,6 +627,19 @@ pub fn disable_quick_unlock(vault_path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+/// True if `open_with_sign_in` has something to work with.
+pub fn sign_in_unlock_enabled(vault_path: &Path) -> bool {
+    append_extension(vault_path, SIGN_IN_UNLOCK).exists()
+}
+
+pub fn disable_sign_in_unlock(vault_path: &Path) -> Result<(), Error> {
+    let path = append_extension(vault_path, SIGN_IN_UNLOCK);
+    if path.exists() {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
 /// Replaces the vault with a backup, once the backup's own master password has
 /// opened it. A vault already here is kept as `<name>.before-restore`, so a
 /// mistaken restore can be undone by restoring that file.
@@ -586,8 +659,9 @@ pub fn restore_backup(backup: &Path, vault_path: &Path, password: &str) -> Resul
         )?;
     }
     replace_file(vault_path, &bytes)?;
-    // It holds the replaced vault's key, which can't open this one.
+    // They hold the replaced vault's key, which can't open this one.
     disable_quick_unlock(vault_path)?;
+    disable_sign_in_unlock(vault_path)?;
     Ok(vault)
 }
 
@@ -1142,6 +1216,87 @@ mod tests {
         assert!(matches!(
             Vault::open_with_quick_unlock(&other, b"signature"),
             Err(Error::QuickUnlockFailed)
+        ));
+    }
+
+    /// Stands in for the operating system's protection in tests.
+    fn fake_protect(bytes: &[u8]) -> Result<Vec<u8>, String> {
+        Ok(bytes.iter().map(|b| b ^ 0x5a).collect())
+    }
+
+    #[test]
+    fn sign_in_unlock_opens_the_vault_and_later_saves_still_use_the_master_password() {
+        let (_dir, path, mut vault) = new_vault();
+        let id = vault.add("Mail", "me", "secret").unwrap();
+        assert!(!sign_in_unlock_enabled(&path));
+
+        vault.enable_sign_in_unlock(fake_protect).unwrap();
+        assert!(sign_in_unlock_enabled(&path));
+        drop(vault);
+
+        let mut opened = Vault::open_with_sign_in(&path, fake_protect).unwrap();
+        assert_eq!(opened.entry(id).unwrap().password, "secret");
+        opened.add("Second", "you", "other").unwrap();
+        drop(opened);
+        assert_eq!(Vault::open(&path, MASTER).unwrap().entries().len(), 2);
+    }
+
+    #[test]
+    fn sign_in_unlock_fails_safely_with_the_wrong_protection_or_when_off() {
+        let (_dir, path, vault) = new_vault();
+        vault.enable_sign_in_unlock(fake_protect).unwrap();
+
+        // The saved key must not be readable as it is.
+        let saved = fs::read_to_string(path.with_file_name("vault.crypass.signin")).unwrap();
+        assert!(!saved.contains(&hex::encode(vault.key.as_slice())));
+
+        let wrong = |bytes: &[u8]| Ok(bytes.to_vec());
+        assert!(matches!(
+            Vault::open_with_sign_in(&path, wrong),
+            Err(Error::SignInUnlockFailed)
+        ));
+        let refused = |_: &[u8]| Err("refused".to_string());
+        assert!(matches!(
+            Vault::open_with_sign_in(&path, refused),
+            Err(Error::SignInUnlockFailed)
+        ));
+
+        disable_sign_in_unlock(&path).unwrap();
+        assert!(!sign_in_unlock_enabled(&path));
+        assert!(Vault::open_with_sign_in(&path, fake_protect).is_err());
+        disable_sign_in_unlock(&path).unwrap();
+    }
+
+    #[test]
+    fn a_password_change_or_restore_turns_sign_in_unlock_off() {
+        let (dir, path, mut vault) = new_vault();
+        let backup = dir.path().join("backup.crypass");
+        export_backup(&path, &backup).unwrap();
+
+        vault.enable_sign_in_unlock(fake_protect).unwrap();
+        vault.change_password(MASTER, NEW_MASTER).unwrap();
+        assert!(!sign_in_unlock_enabled(&path));
+
+        vault.enable_sign_in_unlock(fake_protect).unwrap();
+        restore_backup(&backup, &path, MASTER).unwrap();
+        assert!(!sign_in_unlock_enabled(&path));
+    }
+
+    #[test]
+    fn a_saved_sign_in_key_cannot_open_a_different_vault() {
+        let (dir, path, vault) = new_vault();
+        vault.enable_sign_in_unlock(fake_protect).unwrap();
+
+        let other = dir.path().join("other.crypass");
+        Vault::create_with(&other, MASTER, FAST).unwrap();
+        fs::copy(
+            path.with_file_name("vault.crypass.signin"),
+            dir.path().join("other.crypass.signin"),
+        )
+        .unwrap();
+        assert!(matches!(
+            Vault::open_with_sign_in(&other, fake_protect),
+            Err(Error::SignInUnlockFailed)
         ));
     }
 

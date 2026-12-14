@@ -1,13 +1,23 @@
+use std::ffi::c_void;
 use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use windows::core::{w, HSTRING, PWSTR};
+use super::SystemEvent;
+use windows::core::{w, GUID, HSTRING, PWSTR};
 use windows::Security::Credentials::{
     KeyCredential, KeyCredentialCreationOption, KeyCredentialManager, KeyCredentialStatus,
 };
 use windows::Security::Cryptography::CryptographicBuffer;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, POINT};
+use windows::Win32::Foundation::{
+    CloseHandle, LocalFree, HANDLE, HINSTANCE, HLOCAL, HWND, LPARAM, LRESULT, POINT, WPARAM,
+};
+use windows::Win32::Security::Cryptography::{
+    CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
@@ -16,8 +26,8 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::RemoteDesktop::{
-    WTSFreeMemory, WTSQuerySessionInformationW, WTSSessionInfoEx, WTSINFOEXW, WTS_CURRENT_SESSION,
-    WTS_SESSIONSTATE_LOCK,
+    WTSFreeMemory, WTSQuerySessionInformationW, WTSRegisterSessionNotification, WTSSessionInfoEx,
+    WTSINFOEXW, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK,
 };
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, OpenInputDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_SWITCHDESKTOP,
@@ -37,8 +47,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RETURN, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetCursorPos, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
-    SetForegroundWindow,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
+    RegisterClassW, SetForegroundWindow, TranslateMessage, MSG, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WNDCLASSW,
 };
 
 /// The window that had focus when the shortcut was pressed.
@@ -241,6 +253,199 @@ pub fn lock_screen_is_up() -> bool {
     }
 }
 
+const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
+const WM_POWERBROADCAST: u32 = 0x0218;
+const WTS_SESSION_LOCK: usize = 0x7;
+const WTS_SESSION_UNLOCK: usize = 0x8;
+const PBT_APMSUSPEND: usize = 0x4;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x12;
+const PBT_POWERSETTINGCHANGE: usize = 0x8013;
+const DEVICE_NOTIFY_WINDOW_HANDLE: u32 = 0;
+/// Reports the screen turning off, on or dimmed. On laptops with Modern Standby,
+/// closing and opening the lid often shows up only as this.
+const GUID_CONSOLE_DISPLAY_STATE: GUID = GUID::from_u128(0x6fe69556_704a_47a0_8f24_c28d936fda47);
+const EVENT_WINDOW_CLASS: windows::core::PCWSTR = w!("CrypassSystemEvents");
+
+/// The fixed start of `POWERBROADCAST_SETTING`. Its data follows straight after.
+#[repr(C)]
+struct PowerSettingHeader {
+    setting: GUID,
+    data_length: u32,
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn RegisterPowerSettingNotification(
+        recipient: *mut c_void,
+        setting: *const GUID,
+        flags: u32,
+    ) -> *mut c_void;
+}
+
+static SYSTEM_EVENT_HANDLER: OnceLock<Box<dyn Fn(SystemEvent) + Send + Sync>> = OnceLock::new();
+/// Windows reports the screen's state as soon as the watch starts, and that
+/// first "on" must not look like the user coming back.
+static DISPLAY_WAS_OFF: AtomicBool = AtomicBool::new(false);
+
+/// Calls `handler` when the session locks or unlocks, the PC sleeps or wakes,
+/// and the screen turns off or on. Only the first call does anything.
+pub fn watch_system_events(handler: impl Fn(SystemEvent) + Send + Sync + 'static) {
+    if SYSTEM_EVENT_HANDLER.set(Box::new(handler)).is_err() {
+        return;
+    }
+    // The notifications arrive as window messages, so they need a window and a
+    // message loop of their own.
+    std::thread::spawn(|| unsafe {
+        let Ok(module) = GetModuleHandleW(None) else {
+            return;
+        };
+        let instance: HINSTANCE = module.into();
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(system_event_proc),
+            hInstance: instance,
+            lpszClassName: EVENT_WINDOW_CLASS,
+            ..Default::default()
+        };
+        if RegisterClassW(&class) == 0 {
+            return;
+        }
+        // Never shown. A message-only window would miss the sleep and wake
+        // broadcasts, which only reach top-level windows.
+        let Ok(window) = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            EVENT_WINDOW_CLASS,
+            w!("Crypass"),
+            WINDOW_STYLE::default(),
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance),
+            None,
+        ) else {
+            return;
+        };
+        // NOTIFY_FOR_THIS_SESSION
+        let _ = WTSRegisterSessionNotification(window, 0);
+        RegisterPowerSettingNotification(
+            window.0,
+            &GUID_CONSOLE_DISPLAY_STATE,
+            DEVICE_NOTIFY_WINDOW_HANDLE,
+        );
+
+        let mut message = MSG::default();
+        // 0 means the loop was told to quit, -1 an error.
+        while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    });
+}
+
+extern "system" fn system_event_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let event = match (message, wparam.0) {
+        (WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK) => Some(SystemEvent::Away),
+        (WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK) => Some(SystemEvent::Back),
+        (WM_POWERBROADCAST, PBT_APMSUSPEND) => Some(SystemEvent::Away),
+        (WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC) => Some(SystemEvent::Back),
+        (WM_POWERBROADCAST, PBT_POWERSETTINGCHANGE) => unsafe { display_event(lparam) },
+        _ => None,
+    };
+    if let (Some(event), Some(handler)) = (event, SYSTEM_EVENT_HANDLER.get()) {
+        handler(event);
+    }
+    if message == WM_POWERBROADCAST {
+        // TRUE: the message was handled.
+        return LRESULT(1);
+    }
+    unsafe { DefWindowProcW(window, message, wparam, lparam) }
+}
+
+unsafe fn display_event(lparam: LPARAM) -> Option<SystemEvent> {
+    let base = lparam.0 as *const u8;
+    if base.is_null() {
+        return None;
+    }
+    let header = &*(base as *const PowerSettingHeader);
+    if header.setting != GUID_CONSOLE_DISPLAY_STATE || header.data_length < 4 {
+        return None;
+    }
+    let state = std::ptr::read_unaligned(base.add(size_of::<PowerSettingHeader>()) as *const u32);
+    match state {
+        // Off.
+        0 => {
+            DISPLAY_WAS_OFF.store(true, Ordering::SeqCst);
+            Some(SystemEvent::Away)
+        }
+        // On. Dimmed (2) changes nothing.
+        1 if DISPLAY_WAS_OFF.swap(false, Ordering::SeqCst) => Some(SystemEvent::Back),
+        _ => None,
+    }
+}
+
+/// Mixed into the protection so other apps using DPAPI for the same user can't
+/// unprotect Crypass's data by accident. It is not a secret.
+const SIGN_IN_ENTROPY: &[u8] = b"crypass-sign-in-unlock-v1";
+
+/// Encrypts `data` so only this Windows user, signed in on this PC, can read it
+/// back. Windows ties the key to the user's sign-in password.
+pub fn protect_for_user(data: &[u8]) -> Result<Vec<u8>, String> {
+    dpapi(data, true)
+}
+
+pub fn unprotect_for_user(data: &[u8]) -> Result<Vec<u8>, String> {
+    dpapi(data, false)
+}
+
+fn dpapi(data: &[u8], protect: bool) -> Result<Vec<u8>, String> {
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: data.len() as u32,
+        pbData: data.as_ptr() as *mut u8,
+    };
+    let entropy = CRYPT_INTEGER_BLOB {
+        cbData: SIGN_IN_ENTROPY.len() as u32,
+        pbData: SIGN_IN_ENTROPY.as_ptr() as *mut u8,
+    };
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        let result = if protect {
+            CryptProtectData(
+                &input,
+                w!("Crypass vault key"),
+                Some(&entropy),
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        } else {
+            CryptUnprotectData(
+                &input,
+                None,
+                Some(&entropy),
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        result.map_err(|e| format!("Windows couldn't protect the key: {}", e.message()))?;
+        let bytes =
+            std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+        // The unprotected copy is the vault key: wipe it before freeing.
+        std::ptr::write_bytes(output.pbData, 0, output.cbData as usize);
+        let _ = LocalFree(Some(HLOCAL(output.pbData as *mut c_void)));
+        Ok(bytes)
+    }
+}
+
 const HELLO_KEY_NAME: &str = "Crypass vault unlock";
 /// What Windows Hello signs. RSA signatures of the same data are always the same,
 /// so the signature can act as a secret that only appears after a Hello check.
@@ -418,6 +623,31 @@ pub fn type_text(target: Target, text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Presses Tab once, to move to the next field.
+pub fn press_tab(target: Target) -> Result<(), String> {
+    if unsafe { GetForegroundWindow() } != target.hwnd() {
+        return Err("Stopped because the focus changed.".into());
+    }
+    let key = |key_up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VK_TAB,
+                wScan: 0,
+                dwFlags: if key_up { KEYEVENTF_KEYUP } else { Default::default() },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let inputs = [key(false), key(true)];
+    let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+    if sent as usize != inputs.len() {
+        return Err("Windows blocked the typed input.".into());
+    }
+    Ok(())
+}
+
 fn unicode_input(unit: u16, key_up: bool) -> INPUT {
     let mut flags = KEYEVENTF_UNICODE;
     if key_up {
@@ -434,5 +664,24 @@ fn unicode_input(unit: u16, key_up: bool) -> INPUT {
                 dwExtraInfo: 0,
             },
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protected_data_comes_back_only_through_unprotect() {
+        let key = [7u8; 32];
+        let protected = protect_for_user(&key).unwrap();
+        assert_ne!(protected, key);
+        assert!(!protected.windows(key.len()).any(|w| w == key));
+        assert_eq!(unprotect_for_user(&protected).unwrap(), key);
+
+        let mut tampered = protected.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert!(unprotect_for_user(&tampered).is_err());
     }
 }

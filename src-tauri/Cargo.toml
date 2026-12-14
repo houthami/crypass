@@ -3,7 +3,7 @@ members = ["vault"]
 
 [package]
 name = "crypass"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 
 # Argon2 is far too slow to use without optimisation, even in debug builds.
@@ -21,6 +21,7 @@ tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-autostart = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-global-shortcut = "2"
+tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 crypass-vault = { path = "vault" }
 zeroize = "1"
@@ -34,7 +35,9 @@ windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_System_Com",
+    "Win32_System_LibraryLoader",
     "Win32_System_RemoteDesktop",
     "Win32_System_StationsAndDesktops",
     "Win32_System_SystemInformation",

@@ -37,6 +37,9 @@ let deleteArmed = false;
 // Set after a warning, so a second Enter on the same choice goes ahead.
 let pendingConfirm = null;
 let helloEnabled = false;
+let signInUnlock = false;
+// The confirmed site or app being filled, offered when adding an account.
+let site = null;
 // The screen to go back to if a restore is cancelled.
 let restoreFrom = "unlock";
 
@@ -61,19 +64,26 @@ function clearSecrets() {
 function applyState(view) {
   accounts = view.accounts;
   helloEnabled = view.hello_enabled;
+  site = view.site;
   el("unlock-hello").hidden = !helloEnabled;
   el("settings-hello").textContent = helloEnabled
     ? "Turn off Windows Hello"
     : "Turn on Windows Hello";
+  signInUnlock = view.sign_in_unlock;
+  el("settings-signin").textContent = signInUnlock
+    ? "Unlock with Windows sign-in: On"
+    : "Unlock with Windows sign-in: Off";
 }
 
 // Applies the state Rust reports and resets every screen to its starting point.
-function render(view) {
+// `opened` is true when the popup has just been shown to the user.
+function render(view, opened = false) {
   applyState(view);
   clearSecrets();
   showMessage(el("setup-error"), "");
   showMessage(el("unlock-error"), "");
   showMessage(el("error"), "");
+  showMessage(el("warning"), "");
   el("setup-hint").textContent = `Use at least ${view.min_password_chars} characters.`;
   el("target").textContent = view.target_title || "No window selected";
   search.value = "";
@@ -87,6 +97,9 @@ function render(view) {
   } else if (view.status === "locked") {
     showView("unlock");
     el("unlock-password").focus();
+    // Hello is the quick way in, so it starts by itself. Cancelling it leaves the
+    // password box ready. The short wait lets the popup finish appearing first.
+    if (opened && helloEnabled) setTimeout(unlockWithHello, 150);
   } else {
     showPicker();
   }
@@ -140,7 +153,7 @@ function renderList() {
         // Keep focus in the search box so the popup doesn't lose it mid-click.
         event.preventDefault();
         selected = index;
-        fill();
+        fill({ both: event.shiftKey, force: event.ctrlKey });
       });
       return item;
     }),
@@ -159,23 +172,43 @@ function renderList() {
 function clearConfirm() {
   if (pendingConfirm) {
     pendingConfirm = null;
-    showMessage(el("error"), "");
+    showMessage(el("warning"), "");
   }
 }
 
-async function fill() {
+// Draws the eye back to a warning that a plain Enter didn't get past.
+function nudgeWarning() {
+  const warning = el("warning");
+  warning.classList.remove("nudge");
+  void warning.offsetWidth;
+  warning.classList.add("nudge");
+}
+
+// `both` fills the username, then Tab, then the password. `force` (Ctrl) is the
+// only way past a warning about the site.
+async function fill({ both = false, force = false } = {}) {
   const account = matches[selected];
   if (!account || busy) return;
 
-  const confirmed = pendingConfirm?.id === account.id && pendingConfirm?.field === field;
+  const target = both ? "both" : field;
+  const pending =
+    pendingConfirm?.id === account.id && pendingConfirm?.field === target ? pendingConfirm : null;
+  if (pending?.kind === "site" && !force) {
+    nudgeWarning();
+    return;
+  }
+  const confirmed = pending !== null;
   pendingConfirm = null;
   busy = true;
   showMessage(el("error"), "");
+  showMessage(el("warning"), "");
   try {
-    const outcome = await invoke("fill", { accountId: account.id, field, confirmed });
+    const outcome = await invoke("fill", { accountId: account.id, field: target, confirmed });
     if (outcome.status === "confirm") {
-      pendingConfirm = { id: account.id, field };
-      showMessage(el("error"), outcome.message);
+      pendingConfirm = { id: account.id, field: target, kind: outcome.kind };
+      showMessage(el("warning"), outcome.message);
+    } else if (outcome.status === "partial") {
+      showMessage(el("warning"), outcome.message);
     }
   } catch (message) {
     showMessage(el("error"), String(message));
@@ -193,11 +226,24 @@ function openForm(account) {
   el("form-username").value = account ? account.username : "";
   el("form-password").placeholder = account ? "Leave blank to keep the current password" : "";
   el("form-delete").hidden = !account;
+  // A new account opened while on a site is saved for it unless unticked.
+  const forSite = !account && site !== null;
+  el("form-site-box").hidden = !forSite;
+  el("form-site").checked = forSite;
+  el("form-site-text").textContent = forSite ? `Save for ${site.label}` : "";
+  if (forSite) el("form-label").value = suggestedName(site);
   el("form-delete").textContent = "Delete";
   showMessage(el("form-error"), "");
   renderSites(account);
   showView("form");
-  el("form-label").focus();
+  el(el("form-label").value && !account ? "form-username" : "form-label").focus();
+}
+
+// "bank.com" for a site, "Slack" for slack.exe.
+function suggestedName(site) {
+  if (!site.key.startsWith("app:")) return site.label.replace(/^https?:\/\//, "");
+  const name = site.label.replace(/\.exe$/i, "");
+  return name.charAt(0).toUpperCase() + name.slice(1);
 }
 
 function renderSites(account) {
@@ -316,6 +362,20 @@ function toggleHello() {
   });
 }
 
+function toggleSignInUnlock() {
+  const command = signInUnlock ? "disable_sign_in_unlock" : "enable_sign_in_unlock";
+  showMessage(el("settings-note"), "");
+  run(el("settings-error"), async () => {
+    applyState(await invoke(command));
+    showMessage(
+      el("settings-note"),
+      signInUnlock
+        ? "Crypass now opens when you sign in to Windows. Your master password is still needed to change it, restore a backup or set up another PC. Anyone who can use your Windows account can open Crypass too."
+        : "Crypass asks for your master password again after sleep, locking or 10 minutes idle.",
+    );
+  });
+}
+
 function generatePassword() {
   run(el("form-error"), async () => {
     el("form-password").value = await invoke("generate_password");
@@ -356,10 +416,11 @@ views.form.addEventListener("submit", (event) => {
     username: el("form-username").value,
     password: el("form-password").value,
   };
+  const saveSite = editingId === null && site !== null && el("form-site").checked;
   run(el("form-error"), async () => {
     saved(
       editingId === null
-        ? await invoke("add_account", fields)
+        ? await invoke("add_account", { ...fields, saveSite })
         : await invoke("update_account", { id: editingId, ...fields }),
     );
   });
@@ -385,7 +446,9 @@ views.password.addEventListener("submit", (event) => {
   const hadHello = helloEnabled;
   run(el("password-error"), async () => {
     applyState(await invoke("change_master_password", { current, new: replacement }));
-    const again = hadHello ? " Windows Hello was turned off, so turn it on again to keep using it." : "";
+    const again = hadHello
+      ? " Windows Hello was turned off, so turn it on again to keep using it."
+      : "";
     showSettings(`Master password changed.${again} Save a new backup.`);
   });
 });
@@ -410,6 +473,7 @@ el("unlock-hello").addEventListener("click", unlockWithHello);
 el("settings").addEventListener("click", () => showSettings());
 el("settings-password").addEventListener("click", openPasswordForm);
 el("settings-hello").addEventListener("click", toggleHello);
+el("settings-signin").addEventListener("click", toggleSignInUnlock);
 el("settings-restore").addEventListener("click", () => startRestore(el("settings-error")));
 el("settings-back").addEventListener("click", showPicker);
 el("password-cancel").addEventListener("click", () => showSettings());
@@ -473,7 +537,7 @@ function handlePickerKey(event) {
     case "Enter":
       if (event.target.tagName === "BUTTON") break;
       event.preventDefault();
-      if (!event.repeat) fill();
+      if (!event.repeat) fill({ both: event.shiftKey, force: event.ctrlKey });
       break;
   }
 }
@@ -502,7 +566,7 @@ document.addEventListener("keydown", (event) => {
   if (currentView === "picker") handlePickerKey(event);
 });
 
-listen("popup-opened", ({ payload }) => render(payload));
+listen("popup-opened", ({ payload }) => render(payload, true));
 listen("locked", () => {
   clearSecrets();
   accounts = [];

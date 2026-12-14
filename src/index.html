@@ -60,6 +60,7 @@
       </div>
 
       <ul id="list" role="listbox" aria-label="Accounts"></ul>
+      <p id="warning" class="warning" role="alert" hidden></p>
       <p id="error" class="error" role="alert" hidden></p>
 
       <div class="actions">
@@ -67,7 +68,7 @@
         <button id="edit" type="button">Edit (Ctrl+E)</button>
         <button id="settings" type="button">Settings</button>
       </div>
-      <footer>Enter to fill · Esc to close</footer>
+      <footer>Enter to fill · Shift+Enter fills both · Esc to close</footer>
     </div>
 
     <form id="view-form" class="view" autocomplete="off" hidden>
@@ -91,6 +92,10 @@
         </label>
         <button id="form-generate" type="button">Generate (Ctrl+G)</button>
       </div>
+      <label id="form-site-box" class="check" hidden>
+        <input id="form-site" type="checkbox" />
+        <span id="form-site-text"></span>
+      </label>
       <div id="form-sites-box" hidden>
         <span class="sites-title">Saved for</span>
         <ul id="form-sites"></ul>
@@ -109,6 +114,7 @@
       <p id="settings-note" class="note" role="status" hidden></p>
       <div class="settings-list">
         <button id="settings-password" type="button">Change master password</button>
+        <button id="settings-signin" type="button"></button>
         <button id="settings-hello" type="button"></button>
         <button id="settings-restore" type="button">Restore from backup</button>
       </div>

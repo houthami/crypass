@@ -100,6 +100,12 @@ struct AppState {
     unlock_prompt: AtomicBool,
     /// Chosen in the file dialog. The page never supplies a path itself.
     restore_path: Mutex<Option<PathBuf>>,
+    /// The user came back to the PC (unlock, wake, screen on). The master
+    /// password is asked for once the desktop is showing.
+    prompt_due: AtomicBool,
+    /// The tray's "Start with Windows" item, kept so it can show changes made
+    /// outside the menu.
+    autostart_item: OnceLock<CheckMenuItem<tauri::Wry>>,
 }
 
 impl AppState {
@@ -151,6 +157,10 @@ struct PopupView {
     initial_field: Field,
     min_password_chars: usize,
     hello_enabled: bool,
+    sign_in_unlock: bool,
+    /// The site or app being filled, if it's confirmed. A new account can be
+    /// saved for it straight away.
+    site: Option<SavedSite>,
 }
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -158,6 +168,19 @@ struct PopupView {
 enum Field {
     Username,
     Password,
+    /// The username, then Tab, then the password.
+    Both,
+}
+
+/// How hard a warning is to get past.
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ConfirmKind {
+    /// The account may be going to the wrong site. Needs Ctrl+Enter, so a
+    /// habitual second Enter can't send it.
+    Site,
+    /// The password would be visible. A second Enter is enough.
+    Field,
 }
 
 #[derive(Serialize)]
@@ -165,7 +188,9 @@ enum Field {
 enum FillOutcome {
     Done,
     /// Nothing was typed. Filling again with `confirmed` set goes ahead.
-    Confirm { message: String },
+    Confirm { message: String, kind: ConfirmKind },
+    /// The username was typed, but the password field couldn't be confirmed.
+    Partial { message: String },
 }
 
 fn main_window(app: &AppHandle) -> WebviewWindow {
@@ -225,12 +250,17 @@ fn current_view(state: &AppState) -> PopupView {
 
     PopupView {
         status,
-        target_title: session.map(|s| s.label).unwrap_or_default(),
+        site: key.map(|key| SavedSite {
+            key: key.to_string(),
+            label: matching::display_key(key).to_string(),
+        }),
+        target_title: session.as_ref().map(|s| s.label.clone()).unwrap_or_default(),
         selected_id: recent.map(|last| last.account_id),
         initial_field,
         accounts,
         min_password_chars: crypass_vault::MIN_PASSWORD_CHARS,
         hello_enabled: crypass_vault::quick_unlock_enabled(state.path()),
+        sign_in_unlock: crypass_vault::sign_in_unlock_enabled(state.path()),
     }
 }
 
@@ -249,9 +279,43 @@ fn on_shortcut(app: &AppHandle) {
     show_popup(app, target.map(Session::capture), false);
 }
 
+/// With "Unlock with Windows sign-in" on, opens the vault without asking.
+/// Returns whether the vault is open afterwards. Any failure just means the
+/// master password is asked for as usual.
+fn try_sign_in_unlock(state: &AppState) -> bool {
+    let mut vault = state.vault.lock().unwrap();
+    if vault.is_some() {
+        return true;
+    }
+    if !crypass_vault::sign_in_unlock_enabled(state.path()) {
+        return false;
+    }
+    match Vault::open_with_sign_in(state.path(), platform::unprotect_for_user) {
+        Ok(opened) => {
+            *vault = Some(opened);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Keeps "Unlock with Windows sign-in" working after the vault key changed.
+fn renew_sign_in_unlock(state: &AppState) -> Result<(), String> {
+    state.with_vault(|v| v.enable_sign_in_unlock(platform::protect_for_user))
+}
+
 /// Asks for the master password without waiting for the shortcut.
 fn prompt_unlock(app: &AppHandle) {
     let state = app.state::<AppState>();
+    // Nothing to ask: signing in to Windows was enough.
+    if state.path().exists() && try_sign_in_unlock(&state) {
+        return;
+    }
+    // Several signals can arrive for one return to the PC. Showing the prompt
+    // again would wipe anything already typed into it.
+    if state.unlock_prompt.load(Ordering::SeqCst) && main_window(app).is_visible().unwrap_or(false) {
+        return;
+    }
     let needs_unlock = state.vault.lock().unwrap().is_none() && state.path().exists();
     if needs_unlock {
         show_popup(app, None, true);
@@ -273,6 +337,11 @@ fn hold_prompt_focus(app: AppHandle) {
                 return;
             }
             let window = main_window(&app);
+            // Hidden while Windows Hello asks: focusing it then would pull
+            // focus away from Hello's own window.
+            if !window.is_visible().unwrap_or(false) {
+                continue;
+            }
             if !window.is_focused().unwrap_or(true) {
                 let _ = window.set_focus();
             }
@@ -287,6 +356,9 @@ fn show_popup(app: &AppHandle, session: Option<Session>, unlock_prompt: bool) {
     state.pinned.store(false, Ordering::SeqCst);
     state.unlock_prompt.store(unlock_prompt, Ordering::SeqCst);
     *state.session.lock().unwrap() = session;
+    if state.path().exists() {
+        try_sign_in_unlock(&state);
+    }
 
     if let Ok(size) = window.outer_size() {
         if let Some((x, y)) = platform::popup_position(size.width, size.height) {
@@ -323,12 +395,46 @@ fn lock(app: &AppHandle) {
     let _ = window.hide();
 }
 
+fn lock_if_unlocked(app: &AppHandle) {
+    let unlocked = app.state::<AppState>().vault.lock().unwrap().is_some();
+    if unlocked {
+        lock(app);
+    }
+}
+
+/// Asks for the master password if the user left the PC and is now back at
+/// the desktop. While the lock screen is up it waits, and a later call asks.
+fn prompt_if_back(app: &AppHandle) {
+    if platform::session_is_locked() {
+        return;
+    }
+    if app.state::<AppState>().prompt_due.swap(false, Ordering::SeqCst) {
+        prompt_unlock(app);
+    }
+}
+
+/// What Windows reports straight away. Leaving locks at once; coming back asks
+/// for the master password. Coming back never locks: it can arrive just after
+/// the user has already unlocked.
+fn on_system_event(app: &AppHandle, event: platform::SystemEvent) {
+    match event {
+        platform::SystemEvent::Away => lock_if_unlocked(app),
+        platform::SystemEvent::Back => {
+            app.state::<AppState>().prompt_due.store(true, Ordering::SeqCst);
+            prompt_if_back(app);
+        }
+    }
+}
+
 /// Locks after inactivity, when Windows locks, and after the PC sleeps. After
 /// the last two, it asks for the master password once the user is back.
+///
+/// Windows' own notifications (`on_system_event`) handle most of this as it
+/// happens. This check is the fallback for anything they miss, and it shows a
+/// prompt that had to wait for the lock screen to go.
 fn start_auto_lock(app: AppHandle, idle_limit: Duration) {
     std::thread::spawn(move || {
         let mut last_check = SystemTime::now();
-        let mut prompt_due = false;
         loop {
             std::thread::sleep(AUTO_LOCK_CHECK);
 
@@ -339,21 +445,44 @@ fn start_auto_lock(app: AppHandle, idle_limit: Duration) {
             last_check = now;
 
             let idle = platform::idle_time().is_some_and(|idle| idle >= idle_limit);
-            let desktop_hidden = platform::session_is_locked();
-            if woke_up || idle || desktop_hidden {
-                let unlocked = app.state::<AppState>().vault.lock().unwrap().is_some();
-                if unlocked {
-                    lock(&app);
-                }
+            if woke_up || idle || platform::session_is_locked() {
+                lock_if_unlocked(&app);
             }
 
-            prompt_due |= woke_up || platform::lock_screen_is_up();
-            if prompt_due && !desktop_hidden {
-                prompt_due = false;
-                prompt_unlock(&app);
+            if woke_up || platform::lock_screen_is_up() {
+                app.state::<AppState>().prompt_due.store(true, Ordering::SeqCst);
             }
+            prompt_if_back(&app);
         }
     });
+}
+
+/// The startup entry holds the path of the exe that turned it on. If the exe
+/// has since been moved or replaced, this points it at the copy now running, so
+/// the next sign-in still starts Crypass. An entry turned off in Windows
+/// Settings counts as not enabled and is left alone.
+fn refresh_autostart(app: &AppHandle) {
+    // A development build must never take over the startup entry.
+    if cfg!(debug_assertions) {
+        return;
+    }
+    let manager = app.autolaunch();
+    if manager.is_enabled().unwrap_or(false) {
+        let _ = manager.enable();
+    }
+}
+
+/// A new vault is only useful if Crypass is running when the user needs it, so
+/// it starts with Windows from then on. The tray menu can turn that off.
+fn enable_autostart(app: &AppHandle) {
+    if cfg!(debug_assertions) {
+        return;
+    }
+    if app.autolaunch().enable().is_ok() {
+        if let Some(item) = app.state::<AppState>().autostart_item.get() {
+            let _ = item.set_checked(true);
+        }
+    }
 }
 
 fn auto_lock_idle_limit() -> Duration {
@@ -445,10 +574,15 @@ fn set_pinned(state: State<'_, AppState>, pinned: bool) {
 // Key derivation is deliberately slow, so these two run off the UI thread and
 // don't hold the vault lock while it runs.
 #[tauri::command]
-async fn create_vault(state: State<'_, AppState>, password: String) -> Result<PopupView, String> {
+async fn create_vault(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    password: String,
+) -> Result<PopupView, String> {
     let password = Zeroizing::new(password);
     let vault = Vault::create(state.path(), &password).map_err(|e| e.to_string())?;
     *state.vault.lock().unwrap() = Some(vault);
+    enable_autostart(&app);
     Ok(current_view(&state))
 }
 
@@ -523,6 +657,18 @@ async fn disable_hello(state: State<'_, AppState>) -> Result<PopupView, String> 
 }
 
 #[tauri::command]
+fn enable_sign_in_unlock(state: State<'_, AppState>) -> Result<PopupView, String> {
+    renew_sign_in_unlock(&state)?;
+    Ok(current_view(&state))
+}
+
+#[tauri::command]
+fn disable_sign_in_unlock(state: State<'_, AppState>) -> Result<PopupView, String> {
+    crypass_vault::disable_sign_in_unlock(state.path()).map_err(|e| e.to_string())?;
+    Ok(current_view(&state))
+}
+
+#[tauri::command]
 async fn change_master_password(
     state: State<'_, AppState>,
     current: String,
@@ -530,7 +676,13 @@ async fn change_master_password(
 ) -> Result<PopupView, String> {
     let current = Zeroizing::new(current);
     let new = Zeroizing::new(new);
+    let sign_in = crypass_vault::sign_in_unlock_enabled(state.path());
     state.with_vault(|v| v.change_password(&current, &new))?;
+    // The change removed the saved key, which was for the old password. The
+    // setting stays on, so it's saved again for the new one.
+    if sign_in {
+        let _ = renew_sign_in_unlock(&state);
+    }
     Ok(current_view(&state))
 }
 
@@ -573,10 +725,15 @@ async fn restore_backup(
         .unwrap()
         .clone()
         .ok_or("Choose a backup first.")?;
+    let sign_in = crypass_vault::sign_in_unlock_enabled(state.path());
     let vault = crypass_vault::restore_backup(&backup, state.path(), &password)
         .map_err(|e| e.to_string())?;
 
     *state.vault.lock().unwrap() = Some(vault);
+    // The restore removed the old vault's saved key. Keep the setting as it was.
+    if sign_in {
+        let _ = renew_sign_in_unlock(&state);
+    }
     // Account numbers from the replaced vault mean nothing in this one.
     *state.last_fill.lock().unwrap() = None;
     *state.restore_path.lock().unwrap() = None;
@@ -589,15 +746,28 @@ fn generate_password() -> String {
     crypass_vault::generator::generate(crypass_vault::generator::DEFAULT_LENGTH)
 }
 
+/// With `save_site`, the account is saved for the site or app being filled, so
+/// its first fill there needs no extra step.
 #[tauri::command]
 fn add_account(
     state: State<'_, AppState>,
     label: String,
     username: String,
     password: String,
+    save_site: bool,
 ) -> Result<PopupView, String> {
     let password = Zeroizing::new(password);
-    state.with_vault(|v| v.add(&label, &username, &password))?;
+    // Taken from the session, never from the page.
+    let site = save_site
+        .then(|| state.session.lock().unwrap().as_ref().and_then(|s| s.key.clone()))
+        .flatten();
+    state.with_vault(|v| {
+        let id = v.add(&label, &username, &password)?;
+        if let Some(site) = &site {
+            v.add_match(id, site)?;
+        }
+        Ok(id)
+    })?;
     Ok(current_view(&state))
 }
 
@@ -651,7 +821,15 @@ async fn fill(
         );
     }
 
-    let (value, learn) = {
+    // Filling both starts in the username field.
+    if field == Field::Both && session.is_password == Some(true) {
+        return Err(
+            "The password field is selected. Click the email field first, or press Enter to fill only the password."
+                .into(),
+        );
+    }
+
+    let (first, then_password, learn) = {
         let guard = state.vault.lock().unwrap();
         let vault = guard.as_ref().ok_or("Crypass is locked.")?;
         let entry = vault
@@ -660,18 +838,23 @@ async fn fill(
 
         let decision = matching::check(&entry.matches, session.key.as_deref());
         if !confirmed {
-            if let Some(message) = confirmation_message(&entry.label, &session, field, &decision) {
-                return Ok(FillOutcome::Confirm { message });
+            if let Some((message, kind)) =
+                confirmation_message(&entry.label, &session, field, &decision)
+            {
+                return Ok(FillOutcome::Confirm { message, kind });
             }
         }
 
-        let value = Zeroizing::new(match field {
-            Field::Username => entry.username.clone(),
-            Field::Password => entry.password.clone(),
-        });
-        (value, decision.learn)
+        let username = || Zeroizing::new(entry.username.clone());
+        let password = || Zeroizing::new(entry.password.clone());
+        let (first, then_password) = match field {
+            Field::Username => (username(), None),
+            Field::Password => (password(), None),
+            Field::Both => (username(), Some(password())),
+        };
+        (first, then_password, decision.learn)
     };
-    if value.is_empty() {
+    if first.is_empty() {
         return Err("This account has no email saved.".into());
     }
 
@@ -679,31 +862,43 @@ async fn fill(
     let result = window
         .hide()
         .map_err(|e| e.to_string())
-        .and_then(|_| type_into(&session, &value));
+        .and_then(|_| type_into(&session, &first));
 
-    match result {
-        Ok(()) => {
-            state.session.lock().unwrap().take();
-            *state.last_fill.lock().unwrap() = Some(LastFill {
-                account_id,
-                field,
-                target,
-                at: Instant::now(),
-            });
-            if let Some(key) = learn {
-                // The fill already worked. If this save fails, the site is just
-                // learned on a later fill.
-                let _ = state.with_vault(|v| v.add_match(account_id, &key));
-            }
-            Ok(FillOutcome::Done)
-        }
-        Err(message) => {
-            // Bring the popup back because it's the only place to show the error.
-            let _ = window.show();
-            let _ = window.set_focus();
-            Err(message)
-        }
+    if let Err(message) = result {
+        // Bring the popup back because it's the only place to show the error.
+        show_again(&window);
+        return Err(message);
     }
+
+    state.session.lock().unwrap().take();
+    if let Some(key) = learn {
+        // The fill already worked. If this save fails, the site is just
+        // learned on a later fill.
+        let _ = state.with_vault(|v| v.add_match(account_id, &key));
+    }
+
+    let outcome = match then_password {
+        Some(password) => match type_password_after_tab(&session, &password) {
+            Ok(()) => FillOutcome::Done,
+            Err(message) => FillOutcome::Partial { message },
+        },
+        None => FillOutcome::Done,
+    };
+    // After only the username, opening Crypass again offers this account's password.
+    let filled = match outcome {
+        FillOutcome::Partial { .. } => Field::Username,
+        _ => field,
+    };
+    *state.last_fill.lock().unwrap() = Some(LastFill {
+        account_id,
+        field: filled,
+        target,
+        at: Instant::now(),
+    });
+    if matches!(outcome, FillOutcome::Partial { .. }) {
+        show_again(&window);
+    }
+    Ok(outcome)
 }
 
 fn confirmation_message(
@@ -711,20 +906,55 @@ fn confirmation_message(
     session: &Session,
     field: Field,
     decision: &matching::Decision,
-) -> Option<String> {
-    let again = "Press Enter again to fill anyway.";
+) -> Option<(String, ConfirmKind)> {
+    let anyway = "Press Ctrl+Enter to fill anyway.";
     match &decision.warning {
-        Some(Warning::DifferentSite { saved }) => Some(format!(
-            "{label} is saved for {saved}, not this site. Check the address. {again}"
+        Some(Warning::DifferentSite { saved }) => {
+            let here = session.key.as_deref().map_or("", matching::display_key);
+            Some((
+                format!("{label} is saved for {saved}, but this page is {here}. Check the address. {anyway}"),
+                ConfirmKind::Site,
+            ))
+        }
+        Some(Warning::UnconfirmedSite { saved }) => Some((
+            format!("{label} is saved for {saved}, but this page's address can't be read. {anyway}"),
+            ConfirmKind::Site,
         )),
-        Some(Warning::UnconfirmedSite { saved }) => Some(format!(
-            "{label} is saved for {saved}, and this site can't be confirmed. {again}"
-        )),
-        None if field == Field::Password && session.is_password == Some(false) => Some(format!(
-            "This isn't a password field, so the password would be visible. {again}"
+        None if field == Field::Password && session.is_password == Some(false) => Some((
+            "This isn't a password field, so the password would be visible. Press Enter again to fill anyway."
+                .into(),
+            ConfirmKind::Field,
         )),
         None => None,
     }
+}
+
+/// Moves to the next field and types the password there, but only once that
+/// field is confirmed to be a password field on the same site. Many sign-ins
+/// ask for the email and the password on separate pages, and then the next
+/// field is something else.
+fn type_password_after_tab(session: &Session, password: &str) -> Result<(), String> {
+    let stopped = "The email was filled, but the password wasn't typed";
+    platform::press_tab(session.target)?;
+
+    let mut in_password_field = false;
+    for _ in 0..RECHECK_ATTEMPTS {
+        std::thread::sleep(RECHECK_DELAY);
+        if platform::inspect_focus().is_password == Some(true) {
+            in_password_field = true;
+            break;
+        }
+    }
+    if !in_password_field {
+        return Err(format!(
+            "{stopped} because the next field isn't a password field. Click the password field and press Ctrl+Shift+Space."
+        ));
+    }
+    if !site_is_unchanged(session) {
+        return Err(format!("{stopped} because the page changed."));
+    }
+    platform::type_text(session.target, password)
+        .map_err(|message| format!("{stopped} completely. {message}"))
 }
 
 fn type_into(session: &Session, value: &str) -> Result<(), String> {
@@ -797,6 +1027,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         app.autolaunch().is_enabled().unwrap_or(false),
         None::<&str>,
     )?;
+    let _ = app.state::<AppState>().autostart_item.set(autostart.clone());
     let quit = MenuItem::with_id(app, "quit", "Quit Crypass", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&open, &lock_item, &backup, &autostart, &quit])?;
     let mut tray = TrayIconBuilder::new()
@@ -831,6 +1062,11 @@ fn vault_path(app: &AppHandle) -> Result<PathBuf, Box<dyn std::error::Error>> {
 
 fn main() {
     tauri::Builder::default()
+        // Must come first. Starting Crypass again, for example from its icon
+        // while it's already in the tray, opens the copy that's running.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_popup(app, None, false);
+        }))
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             Some(vec![AUTOSTART_ARG]),
@@ -861,6 +1097,8 @@ fn main() {
             unlock_with_hello,
             enable_hello,
             disable_hello,
+            enable_sign_in_unlock,
+            disable_sign_in_unlock,
             change_master_password,
             pick_backup,
             restore_backup,
@@ -883,9 +1121,24 @@ fn main() {
             let _ = handle.state::<AppState>().vault_path.set(path);
 
             setup_tray(handle)?;
-            app.global_shortcut().register(SHORTCUT).map_err(|e| {
-                format!("Couldn't register {SHORTCUT}; another app may be using it: {e}")
-            })?;
+            refresh_autostart(handle);
+            let events_app = handle.clone();
+            platform::watch_system_events(move |event| on_system_event(&events_app, event));
+            // Without the shortcut, the tray still works, so Crypass keeps running
+            // and says why instead of closing without a word.
+            if let Err(error) = app.global_shortcut().register(SHORTCUT) {
+                let app = handle.clone();
+                std::thread::spawn(move || {
+                    show_message(
+                        &app,
+                        &format!(
+                            "Ctrl+Shift+Space is already used by another app, so it won't open Crypass. \
+                             Use the tray icon instead, or close the other app and restart Crypass.\n\n{error}"
+                        ),
+                        MessageDialogKind::Warning,
+                    );
+                });
+            }
             start_auto_lock(handle.clone(), auto_lock_idle_limit());
             Ok(())
         })
